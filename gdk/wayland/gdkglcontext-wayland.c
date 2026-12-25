@@ -229,11 +229,17 @@ gdk_wayland_gl_context_end_frame (GdkGLContext   *context,
   GdkWaylandDisplay *display_wayland = GDK_WAYLAND_DISPLAY (display);
   GdkWaylandGLContext *context_wayland = GDK_WAYLAND_GL_CONTEXT (context);
   EGLSurface egl_surface;
+  gboolean gl_frame_requested = FALSE;
+  EGLBoolean swapped;
 
   gdk_gl_context_make_current (context);
 
   egl_surface = gdk_wayland_window_get_egl_surface (window->impl_window,
                                                     context_wayland->egl_config);
+  if (egl_surface == EGL_NO_SURFACE)
+    return;
+
+  gl_frame_requested = gdk_wayland_window_begin_gl_frame (window->impl_window);
 
   if (display_wayland->have_egl_swap_buffers_with_damage)
     {
@@ -250,11 +256,14 @@ gdk_wayland_gl_context_end_frame (GdkGLContext   *context,
           rects[j++] = rect.width;
           rects[j++] = rect.height;
         }
-      eglSwapBuffersWithDamageEXT (display_wayland->egl_display, egl_surface, rects, n_rects);
+      swapped = eglSwapBuffersWithDamageEXT (display_wayland->egl_display, egl_surface, rects, n_rects);
       g_free (rects);
     }
   else
-    eglSwapBuffers (display_wayland->egl_display, egl_surface);
+    swapped = eglSwapBuffers (display_wayland->egl_display, egl_surface);
+
+  if (gl_frame_requested)
+    gdk_wayland_window_end_gl_frame (window->impl_window, swapped == EGL_TRUE);
 }
 
 static void

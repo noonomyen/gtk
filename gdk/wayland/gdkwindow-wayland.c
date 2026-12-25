@@ -147,6 +147,7 @@ struct _GdkWindowImplWayland
   unsigned int use_custom_surface : 1;
   unsigned int pending_buffer_attached : 1;
   unsigned int pending_commit : 1;
+  unsigned int pending_gl_frame : 1;
   unsigned int awaiting_frame : 1;
   unsigned int using_csd : 1;
   unsigned int suspended : 1;
@@ -682,27 +683,12 @@ on_frame_clock_before_paint (GdkFrameClock *clock,
 }
 
 static void
-on_frame_clock_after_paint (GdkFrameClock *clock,
-                            GdkWindow     *window)
+request_frame_callbacks (GdkWindow *window)
 {
   GdkWindowImplWayland *impl = GDK_WINDOW_IMPL_WAYLAND (window->impl);
   struct wl_callback *callback;
   GHashTableIter iter;
   gpointer surface, surface_callback;
-
-  if (!impl->pending_commit)
-    return;
-
-  if (window->update_freeze_count > 0)
-    return;
-
-  _gdk_frame_clock_freeze (clock);
-
-  /* Before we commit a new buffer, make sure we've backfilled
-   * undrawn parts from any old committed buffer
-   */
-  if (impl->pending_buffer_attached)
-    read_back_cairo_surface (window);
 
   if (impl->surface_callback == NULL)
     {
@@ -721,22 +707,54 @@ on_frame_clock_after_paint (GdkFrameClock *clock,
       wl_callback_add_listener (callback, &frame_listener, window);
       g_hash_table_iter_replace (&iter, callback);
     }
+}
 
-  /* From this commit forward, we can't write to the buffer,
-   * it's "live".  In the future, if we need to stage more changes
-   * we have to allocate a new staging buffer and draw to it instead.
-   *
-   * Our one saving grace is if the compositor releases the buffer
-   * before we need to stage any changes, then we can take it back and
-   * use it again.
-   */
-  wl_surface_commit (impl->display_server.wl_surface);
+static void
+on_frame_clock_after_paint (GdkFrameClock *clock,
+                            GdkWindow     *window)
+{
+  GdkWindowImplWayland *impl = GDK_WINDOW_IMPL_WAYLAND (window->impl);
+  gboolean has_gl_frame = impl->pending_gl_frame && impl->surface_callback != NULL;
 
-  if (impl->pending_buffer_attached)
-    impl->committed_cairo_surface = g_steal_pointer (&impl->staging_cairo_surface);
+  if (!impl->pending_commit && !has_gl_frame)
+    {
+      impl->pending_gl_frame = FALSE;
+      return;
+    }
 
-  impl->pending_buffer_attached = FALSE;
-  impl->pending_commit = FALSE;
+  if (window->update_freeze_count > 0)
+    return;
+
+  _gdk_frame_clock_freeze (clock);
+
+  if (impl->pending_commit)
+    {
+      /* Before we commit a new buffer, make sure we've backfilled
+       * undrawn parts from any old committed buffer
+       */
+      if (impl->pending_buffer_attached)
+        read_back_cairo_surface (window);
+
+      request_frame_callbacks (window);
+
+      /* From this commit forward, we can't write to the buffer,
+       * it's "live".  In the future, if we need to stage more changes
+       * we have to allocate a new staging buffer and draw to it instead.
+       *
+       * Our one saving grace is if the compositor releases the buffer
+       * before we need to stage any changes, then we can take it back and
+       * use it again.
+       */
+      wl_surface_commit (impl->display_server.wl_surface);
+
+      if (impl->pending_buffer_attached)
+        impl->committed_cairo_surface = g_steal_pointer (&impl->staging_cairo_surface);
+
+      impl->pending_buffer_attached = FALSE;
+      impl->pending_commit = FALSE;
+    }
+
+  impl->pending_gl_frame = FALSE;
   impl->pending_frame_counter = gdk_frame_clock_get_frame_counter (clock);
   impl->awaiting_frame = TRUE;
 
@@ -3571,6 +3589,7 @@ gdk_wayland_window_hide_surface (GdkWindow *window)
   _gdk_wayland_window_clear_saved_size (window);
   drop_cairo_surfaces (window);
   impl->pending_commit = FALSE;
+  impl->pending_gl_frame = FALSE;
   impl->mapped = FALSE;
 }
 
@@ -5229,6 +5248,45 @@ gdk_wayland_window_get_wl_egl_window (GdkWindow *window)
     }
 
   return impl->display_server.egl_window;
+}
+
+gboolean
+gdk_wayland_window_begin_gl_frame (GdkWindow *window)
+{
+  GdkWindowImplWayland *impl;
+
+  g_return_val_if_fail (GDK_IS_WAYLAND_WINDOW (window), FALSE);
+
+  impl = GDK_WINDOW_IMPL_WAYLAND (window->impl);
+  if (GDK_WINDOW_DESTROYED (window) ||
+      !GDK_WINDOW_IS_MAPPED (window) ||
+      !impl->display_server.wl_surface ||
+      window->update_freeze_count > 0 ||
+      impl->awaiting_frame ||
+      impl->pending_gl_frame)
+    return FALSE;
+
+  request_frame_callbacks (window);
+  return TRUE;
+}
+
+void
+gdk_wayland_window_end_gl_frame (GdkWindow *window,
+                                 gboolean   swapped)
+{
+  GdkWindowImplWayland *impl;
+
+  g_return_if_fail (GDK_IS_WAYLAND_WINDOW (window));
+
+  impl = GDK_WINDOW_IMPL_WAYLAND (window->impl);
+  if (swapped)
+    {
+      impl->pending_gl_frame = TRUE;
+    }
+  else if (!impl->awaiting_frame)
+    {
+      g_clear_pointer (&impl->surface_callback, wl_callback_destroy);
+    }
 }
 
 EGLSurface
